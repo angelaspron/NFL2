@@ -56,8 +56,8 @@ class BolaoApp {
                 this.currentWeek = determineCurrentWeek(this.data.matches);
             }
             this.renderAll();
-        } else {
-            // Se for o primeiro acesso e a nuvem ainda estiver vazia, salva a base atual na nuvem
+        } else if (typeof window !== "undefined" && window.__bolaoRemoteTrulyEmpty === true) {
+            // Se for o primeiro acesso real e a nuvem ainda estiver vazia (sem erro de rede), salva a base atual na nuvem
             saveBolaoData(this.data);
         }
 
@@ -252,6 +252,7 @@ class BolaoApp {
                     match.score1 = targetScore1;
                     match.score2 = targetScore2;
                     match.status = targetStatus;
+                    match.updatedAt = new Date().toISOString();
                     updatedCount++;
                 }
             }
@@ -442,8 +443,20 @@ class BolaoApp {
         return { wins, ties, losses, recordStr };
     }
 
+    getScoringWeights() {
+        const rawWin = this.data?.settings?.pointsWinner;
+        const rawDiff = this.data?.settings?.pointsExactDiff;
+        const ptsWinner = (rawWin !== undefined && rawWin !== null && rawWin !== "" && !isNaN(Number(rawWin)) && Number(rawWin) >= 1)
+            ? Number(rawWin)
+            : 1;
+        const ptsExact = (rawDiff !== undefined && rawDiff !== null && rawDiff !== "" && !isNaN(Number(rawDiff)) && Number(rawDiff) >= 0)
+            ? Number(rawDiff)
+            : 1;
+        return { ptsWinner, ptsExact };
+    }
+
     getMatchOfficialResult(match) {
-        if (match.status === "scheduled" || match.score1 === null || match.score2 === null || match.score1 === undefined || match.score2 === undefined || match.score1 === "" || match.score2 === "") {
+        if (!match || (match.status !== "finished" && match.status !== "post") || match.score1 === null || match.score2 === null || match.score1 === undefined || match.score2 === undefined || match.score1 === "" || match.score2 === "") {
             return {
                 finished: false,
                 winner: null,
@@ -453,6 +466,13 @@ class BolaoApp {
 
         const s1 = parseInt(match.score1, 10);
         const s2 = parseInt(match.score2, 10);
+        if (isNaN(s1) || isNaN(s2)) {
+            return {
+                finished: false,
+                winner: null,
+                diff: null
+            };
+        }
         let winner = null;
 
         if (s1 > s2) winner = match.team1;
@@ -487,8 +507,7 @@ class BolaoApp {
         const exactDiffHit = (winnerHit && userDiff === official.diff);
 
         let pts = 0;
-        const ptsWinner = Number(this.data.settings.pointsWinner) || 1;
-        const ptsExact = Number(this.data.settings.pointsExactDiff) || 1;
+        const { ptsWinner, ptsExact } = this.getScoringWeights();
 
         if (winnerHit) {
             pts += ptsWinner;
@@ -600,16 +619,15 @@ class BolaoApp {
     }
 
     renderRulesHeader() {
-        const pWin = Number(this.data.settings.pointsWinner) || 1;
-        const pDiff = Number(this.data.settings.pointsExactDiff) || 1;
+        const { ptsWinner: pWin, ptsExact: pDiff } = this.getScoringWeights();
         const pTotal = pWin + pDiff;
 
         const bWin = document.getElementById("ruleWinnerPointsBadge");
         const bDiff = document.getElementById("ruleDiffPointsBadge");
         const bTotal = document.getElementById("ruleTotalPointsBadge");
 
-        if (bWin) bWin.textContent = `${pWin} PONTO${pWin > 1 ? 'S' : ''}`;
-        if (bDiff) bDiff.textContent = `+${pDiff} PONTO${pDiff > 1 ? 'S' : ''}`;
+        if (bWin) bWin.textContent = `${pWin} PONTO${pWin !== 1 ? 'S' : ''}`;
+        if (bDiff) bDiff.textContent = `+${pDiff} PONTO${pDiff !== 1 ? 'S' : ''}`;
         if (bTotal) bTotal.textContent = `${pTotal} PONTOS TOTAL`;
     }
 
@@ -985,6 +1003,7 @@ class BolaoApp {
             const record2 = this.getTeamRecord(match.team2).recordStr;
             const pred = this.data.predictions[match.id]?.[activeUser.id] || { winner: null, diff: 3 };
             const official = this.getMatchOfficialResult(match);
+            const isInProgress = (match.status === "in_progress" && match.score1 !== null && match.score2 !== null && match.score1 !== "" && match.score2 !== "");
             const isLocked = isMatchLockedByTime(match) && !this.isAdmin;
 
             const isTeam1Selected = (pred.winner === match.team1);
@@ -996,8 +1015,8 @@ class BolaoApp {
                         <span class="match-time-tag">
                             📅 ${match.date} • ⏰ ${match.time} BRT
                         </span>
-                        <span class="match-status-badge ${official.finished ? 'finished' : (isLocked ? 'locked' : 'scheduled')}">
-                            ${official.finished ? `Final: ${match.score1} x ${match.score2}` : (isLocked ? '🔒 Apostas Encerradas' : 'Em Breve')}
+                        <span class="match-status-badge ${official.finished ? 'finished' : (isInProgress ? 'locked' : (isLocked ? 'locked' : 'scheduled'))}">
+                            ${official.finished ? `Final: ${match.score1} x ${match.score2}` : (isInProgress ? `🔴 Ao Vivo: ${match.score1} x ${match.score2}` : (isLocked ? '🔒 Apostas Encerradas' : 'Em Breve'))}
                         </span>
                     </div>
 
@@ -1018,7 +1037,7 @@ class BolaoApp {
                         <!-- VS / Placar -->
                         <div class="match-vs-divider">
                             <span>@</span>
-                            ${official.finished ? `
+                            ${(official.finished || isInProgress) ? `
                                 <div class="live-score-preview">
                                     ${match.score1} - ${match.score2}
                                 </div>
@@ -1109,6 +1128,7 @@ class BolaoApp {
                     }
                     this.data.predictions[matchId][userId].winner = chosenTeam;
                     this.data.predictions[matchId][userId].diff = parseInt(diffInput.value, 10) || 1;
+                    this.data.predictions[matchId][userId].updatedAt = new Date().toISOString();
 
                     const newPred = { ...this.data.predictions[matchId][userId] };
                     saveBolaoData(this.data);
@@ -1211,9 +1231,10 @@ class BolaoApp {
         const oldPred = this.data.predictions[matchId][userId] ? { ...this.data.predictions[matchId][userId] } : null;
 
         if (!this.data.predictions[matchId][userId]) {
-            this.data.predictions[matchId][userId] = { winner: null, diff: newDiff };
+            this.data.predictions[matchId][userId] = { winner: null, diff: newDiff, updatedAt: new Date().toISOString() };
         } else {
             this.data.predictions[matchId][userId].diff = newDiff;
+            this.data.predictions[matchId][userId].updatedAt = new Date().toISOString();
         }
 
         const newPred = { ...this.data.predictions[matchId][userId] };
@@ -1654,11 +1675,19 @@ class BolaoApp {
 
                 const match = this.data.matches.find(m => m.id === matchId);
                 if (match) {
+                    const nextScore1 = s1Val !== "" ? parseInt(s1Val, 10) : null;
+                    const nextScore2 = s2Val !== "" ? parseInt(s2Val, 10) : null;
+                    const nextStatus = (nextScore1 !== null && nextScore2 !== null) ? "finished" : "scheduled";
+                    const scoreOrStatusChanged = (match.score1 !== nextScore1 || match.score2 !== nextScore2 || match.status !== nextStatus);
+
                     match.date = dateVal;
                     match.time = timeVal;
-                    match.score1 = s1Val !== "" ? parseInt(s1Val, 10) : null;
-                    match.score2 = s2Val !== "" ? parseInt(s2Val, 10) : null;
-                    match.status = (match.score1 !== null && match.score2 !== null) ? "finished" : "scheduled";
+                    match.score1 = nextScore1;
+                    match.score2 = nextScore2;
+                    match.status = nextStatus;
+                    if (scoreOrStatusChanged) {
+                        match.updatedAt = new Date().toISOString();
+                    }
                 }
             });
 
@@ -1705,8 +1734,7 @@ class BolaoApp {
         const mainContent = document.getElementById("mainContentArea");
         if (!mainContent) return;
 
-        const pWin = Number(this.data.settings.pointsWinner) || 1;
-        const pDiff = Number(this.data.settings.pointsExactDiff) || 1;
+        const { ptsWinner: pWin, ptsExact: pDiff } = this.getScoringWeights();
         const seasonName = this.data.settings.season || "2026-2027";
 
         const teamOptionsHtml = (selectedTeamId) => {

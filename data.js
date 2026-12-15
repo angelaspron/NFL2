@@ -2832,7 +2832,7 @@ const INITIAL_BOLAO_DATA = {
         "team2":  "MIN",
         "score2":  null,
         "team1":  "CHI",
-        "time":  "14:",
+        "time":  "14:00",
         "date":  "Dom, 10/01",
         "status":  "scheduled",
         "week":  18
@@ -2898,7 +2898,7 @@ const INITIAL_BOLAO_DATA = {
         "team2":  "CAR",
         "score2":  null,
         "team1":  "ATL",
-        "time":  "14:",
+        "time":  "14:00",
         "date":  "Dom, 10/01",
         "status":  "scheduled",
         "week":  18
@@ -2908,6 +2908,9 @@ const INITIAL_BOLAO_DATA = {
         "score1":  null,
         "team2":  "ARI",
         "score2":  null,
+        "team1":  "SF",
+        "time":  "21:35",
+        "date":  "Dom, 10/01",
         "status":  "scheduled",
         "week":  18
     }
@@ -2943,14 +2946,90 @@ if (window.supabase) {
     }
 }
 
+function hasValidMatchScore(m) {
+    return !!(
+        m &&
+        m.status &&
+        m.status !== "scheduled" &&
+        m.score1 !== null && m.score1 !== undefined && m.score1 !== "" &&
+        m.score2 !== null && m.score2 !== undefined && m.score2 !== "" &&
+        !isNaN(parseInt(m.score1, 10)) &&
+        !isNaN(parseInt(m.score2, 10))
+    );
+}
+
+function applySavedScoresToBaseMatches(baseMatches, sourceMatches, isOverlay = false) {
+    if (!Array.isArray(sourceMatches)) return;
+    const baseMap = new Map(baseMatches.map(m => [m.id, m]));
+
+    sourceMatches.forEach(src => {
+        if (!src || !src.id) return;
+        const target = baseMap.get(src.id);
+
+        if (!target) {
+            // Preserva partidas customizadas adicionadas pelo Admin
+            if (src.team1 && src.team2) {
+                const cloned = JSON.parse(JSON.stringify(src));
+                baseMatches.push(cloned);
+                baseMap.set(cloned.id, cloned);
+            }
+            return;
+        }
+
+        // Se ambos possuem carimbo de atualização (updatedAt), vence o mais recente (inclusive limpeza manual pelo Admin)
+        if (src.updatedAt && target.updatedAt) {
+            if (new Date(src.updatedAt) >= new Date(target.updatedAt)) {
+                target.score1 = hasValidMatchScore(src) ? parseInt(src.score1, 10) : null;
+                target.score2 = hasValidMatchScore(src) ? parseInt(src.score2, 10) : null;
+                target.status = hasValidMatchScore(src) ? src.status : "scheduled";
+                target.updatedAt = src.updatedAt;
+            }
+            return;
+        }
+
+        // Se apenas a origem possui updatedAt explícito (ex: edição/limpeza recente na nuvem ou local)
+        if (src.updatedAt && !target.updatedAt) {
+            if (hasValidMatchScore(src)) {
+                target.score1 = parseInt(src.score1, 10);
+                target.score2 = parseInt(src.score2, 10);
+                target.status = src.status;
+                target.updatedAt = src.updatedAt;
+            } else if (src.status === "scheduled") {
+                target.score1 = null;
+                target.score2 = null;
+                target.status = "scheduled";
+                target.updatedAt = src.updatedAt;
+            }
+            return;
+        }
+
+        // Caso sem updatedAt (dados legados): preserva placares válidos sem rebaixar "finished" para "in_progress"
+        if (hasValidMatchScore(src)) {
+            const targetIsFinished = (target.status === "finished" || target.status === "post") && hasValidMatchScore(target);
+            const srcIsInProgress = src.status === "in_progress";
+            if (targetIsFinished && srcIsInProgress) {
+                return;
+            }
+            if (!hasValidMatchScore(target) || isOverlay || (src.status === "finished" && target.status !== "finished")) {
+                target.score1 = parseInt(src.score1, 10);
+                target.score2 = parseInt(src.score2, 10);
+                target.status = src.status;
+            }
+        }
+    });
+}
+
 function loadBolaoData() {
     try {
         const saved = localStorage.getItem("nfl_bolao_2026_data_v2");
         if (saved) {
             const parsed = JSON.parse(saved);
             if (parsed.matches && parsed.matches.length > 0) {
-                // Garante que a lista de partidas esteja sempre sincronizada com a tabela oficial (datas, times, horas e status)
-                parsed.matches = INITIAL_BOLAO_DATA.matches;
+                // Clona a tabela oficial e preserva os placares já apurados localmente
+                const savedMatches = parsed.matches;
+                const baseMatches = JSON.parse(JSON.stringify(INITIAL_BOLAO_DATA.matches));
+                applySavedScoresToBaseMatches(baseMatches, savedMatches, false);
+                parsed.matches = baseMatches;
 
                 if (!parsed.settings) parsed.settings = {};
                 if (!parsed.settings.adminPassword) parsed.settings.adminPassword = "Pats87";
@@ -3397,20 +3476,11 @@ function mergeBolaoData(localData, remoteData) {
 
     const merged = JSON.parse(JSON.stringify(remoteData));
 
-    // 1. Garante que partidas sigam a lista oficial de datas/times
-    merged.matches = INITIAL_BOLAO_DATA.matches;
-
-    // Preserve ou atualize os placares reais se existirem no remoto ou local
-    if (localData.matches && Array.isArray(localData.matches)) {
-        localData.matches.forEach(lm => {
-            const rm = merged.matches.find(m => m.id === lm.id);
-            if (rm) {
-                if (lm.score1 !== null && lm.score1 !== undefined) rm.score1 = lm.score1;
-                if (lm.score2 !== null && lm.score2 !== undefined) rm.score2 = lm.score2;
-                if (lm.status && lm.status !== "scheduled") rm.status = lm.status;
-            }
-        });
-    }
+    // 1. Garante que partidas sigam a lista oficial clonada (sem mutar INITIAL_BOLAO_DATA)
+    // e preserva placares tanto locais quanto remotos (nuvem Supabase)
+    merged.matches = JSON.parse(JSON.stringify(INITIAL_BOLAO_DATA.matches));
+    applySavedScoresToBaseMatches(merged.matches, localData.matches, false);
+    applySavedScoresToBaseMatches(merged.matches, remoteData.matches, true);
 
     // 2. Mescla a lista de Participantes (para não sumir cadastros como João Pedro)
     const participantMap = new Map();
@@ -3431,9 +3501,15 @@ function mergeBolaoData(localData, remoteData) {
             const localUserPred = localPreds[matchId][userId];
             const remoteUserPred = merged.predictions[matchId][userId];
 
-            // Se existir no local mas não no remoto (ou se o local tiver vencedor preenchido e o remoto não), preserva o local
+            // Se existir no local mas não no remoto (ou se o local for mais recente via updatedAt), preserva o local
             if (localUserPred && localUserPred.winner) {
                 if (!remoteUserPred || !remoteUserPred.winner) {
+                    merged.predictions[matchId][userId] = localUserPred;
+                } else if (localUserPred.updatedAt && remoteUserPred.updatedAt) {
+                    if (new Date(localUserPred.updatedAt) > new Date(remoteUserPred.updatedAt)) {
+                        merged.predictions[matchId][userId] = localUserPred;
+                    }
+                } else if (localUserPred.updatedAt && !remoteUserPred.updatedAt) {
                     merged.predictions[matchId][userId] = localUserPred;
                 }
             }
@@ -3507,16 +3583,22 @@ function saveBolaoData(data) {
 }
 
 async function fetchRemoteBolaoData(currentLocalData = null) {
+    if (typeof window !== "undefined") window.__bolaoRemoteTrulyEmpty = false;
     if (!supabaseClient) return null;
     try {
         const { data, error } = await supabaseClient
             .from("nfl_bolao_store")
             .select("data")
             .eq("id", "main_data")
-            .single();
+            .maybeSingle();
 
         if (error) {
-            console.warn("Nenhum dado remoto encontrado ainda ou erro ao buscar:", error.message);
+            console.warn("Erro ao buscar dados remotos no Supabase:", error.message);
+            return null;
+        }
+
+        if (!data) {
+            if (typeof window !== "undefined") window.__bolaoRemoteTrulyEmpty = true;
             return null;
         }
 
